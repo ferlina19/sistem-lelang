@@ -20,7 +20,6 @@ if (nzchar(google_json)) {
   writeBin(charToRaw(google_json), json_path)
   gs4_auth(path = json_path)
 } else if (interactive()) {
-  # Hanya berjalan jika dibuka manual di RStudio laptop
   gs4_auth()
 } else {
   stop("Variabel GOOGLE_JSON belum terbaca di Posit Connect Cloud! Cek Settings > Environment lalu klik Save dan Republish.")
@@ -33,6 +32,7 @@ cols_barang <- c(
   "hdle_terakhir", "harga_uda", "golongan_periode", "status_lelang", "jenis_laku",
   "harga_terjual", "riwayat_periode", "jumlah_ikut_lelang"
 )
+cols_kontak <- c("id_kontak", "no_sbg", "nama", "no_hp_1", "no_hp_2", "kategori", "status_kontak", "tgl_input")
 
 empty_akad_df <- function() {
   data.frame(
@@ -54,13 +54,23 @@ empty_barang_df <- function() {
   )
 }
 
+empty_kontak_df <- function() {
+  data.frame(
+    id_kontak = character(), no_sbg = character(), nama = character(),
+    no_hp_1 = character(), no_hp_2 = character(), kategori = character(),
+    status_kontak = character(), tgl_input = character(),
+    stringsAsFactors = FALSE
+  )
+}
+
 init_gsheet <- function() {
   req(SHEET_URL != "")
   existing_sheets <- sheet_names(SHEET_URL)
   semua_tab <- c(
     "MASTER_AKAD", "MASTER_BARANG",
     "1_Pra_Lelang", "2_Lelang_Hari_H", "3_Rekap_Periode",
-    "4_Rekap_Produk", "5_Bank_Barang_Sisa", "6_Kredit_Tombokan"
+    "4_Rekap_Produk", "5_Bank_Barang_Sisa", "6_Kredit_Tombokan",
+    "7_Kontak_Nasabah"
   )
   for (nm in semua_tab) {
     if (!nm %in% existing_sheets) {
@@ -68,6 +78,8 @@ init_gsheet <- function() {
         sheet_write(empty_akad_df(), ss = SHEET_URL, sheet = nm)
       } else if (nm == "MASTER_BARANG") {
         sheet_write(empty_barang_df(), ss = SHEET_URL, sheet = nm)
+      } else if (nm == "7_Kontak_Nasabah") {
+        sheet_write(empty_kontak_df(), ss = SHEET_URL, sheet = nm)
       } else {
         sheet_write(data.frame(Info = "Belum ada data"), ss = SHEET_URL, sheet = nm)
       }
@@ -87,9 +99,22 @@ load_from_gsheet <- function() {
     if (nrow(df) == 0) empty_barang_df() else as.data.frame(df, stringsAsFactors = FALSE)
   }, error = function(e) empty_barang_df())
   
+  kontak <- tryCatch({
+    df <- read_sheet(SHEET_URL, sheet = "7_Kontak_Nasabah", col_types = "cccccccc")
+    if (nrow(df) == 0 || !"id_kontak" %in% names(df)) {
+      empty_kontak_df()
+    } else {
+      df <- as.data.frame(df, stringsAsFactors = FALSE)
+      if (!"no_hp_1" %in% names(df) && "no_hp" %in% names(df)) df$no_hp_1 <- df$no_hp
+      if (!"no_hp_2" %in% names(df)) df$no_hp_2 <- ""
+      df[, cols_kontak, drop = FALSE]
+    }
+  }, error = function(e) empty_kontak_df())
+  
   list(
     akad = akad %>% distinct(no_akad, .keep_all = TRUE),
-    barang = barang %>% distinct(id_barang, .keep_all = TRUE)
+    barang = barang %>% distinct(id_barang, .keep_all = TRUE),
+    kontak = kontak %>% distinct(id_kontak, .keep_all = TRUE)
   )
 }
 
@@ -103,7 +128,11 @@ sync_barang_to_gsheet <- function(df_barang) {
   sheet_write(out, ss = SHEET_URL, sheet = "MASTER_BARANG")
 }
 
-# Fungsi menulis 6 sheet laporan terpisah tiap tab secara otomatis
+sync_kontak_to_gsheet <- function(df_kontak) {
+  out <- if (nrow(df_kontak) == 0) empty_kontak_df() else df_kontak[, cols_kontak, drop = FALSE]
+  sheet_write(out, ss = SHEET_URL, sheet = "7_Kontak_Nasabah")
+}
+
 sync_laporan_tabs_to_gsheet <- function(df_akad, df_barang, periode_aktif) {
   akd <- df_akad %>% distinct(no_akad, .keep_all = TRUE)
   brg <- df_barang %>% distinct(id_barang, .keep_all = TRUE)
@@ -221,6 +250,27 @@ sync_laporan_tabs_to_gsheet <- function(df_akad, df_barang, periode_aktif) {
   sheet_write(t6, ss = SHEET_URL, sheet = "6_Kredit_Tombokan")
 }
 
+# Normalisasi Nomor HP ke format internasional 628... (mendukung 08..., +628..., 628..., atau 8...)
+normalisasi_hp <- function(hp) {
+  hp_clean <- gsub("[^0-9]", "", as.character(hp))
+  ifelse(
+    hp_clean == "" | is.na(hp_clean) | nchar(hp_clean) < 9, "",
+    ifelse(grepl("^0", hp_clean), sub("^0", "62", hp_clean),
+           ifelse(grepl("^8", hp_clean), paste0("62", hp_clean), hp_clean))
+  )
+}
+
+# Ekstrak hingga 2 nomor HP berbeda dari blok teks PDF nasabah
+ekstrak_dua_hp <- function(teks_blok, no_sbg_exclude = "") {
+  teks_bersih <- gsub(no_sbg_exclude, " ", teks_blok, fixed = TRUE)
+  kandidat <- str_extract_all(teks_bersih, "(?:\\+?62|0)?8[1-9][0-9\\s\\-]{7,13}")[[1]]
+  hp_norm  <- unique(normalisasi_hp(kandidat))
+  hp_norm  <- hp_norm[hp_norm != "" & nchar(hp_norm) >= 10 & nchar(hp_norm) <= 15]
+  hp1 <- if (length(hp_norm) >= 1) hp_norm[1] else ""
+  hp2 <- if (length(hp_norm) >= 2) hp_norm[2] else ""
+  c(hp1, hp2)
+}
+
 master_kadar <- c(
   "8" = 33.3, "10" = 40.0, "14" = 60.0, "16" = 68.0, "17" = 72.0,
   "18" = 73.0, "20" = 83.0, "21" = 86.0, "22" = 90.0, "23" = 93.0, "24" = 100.0
@@ -247,8 +297,13 @@ opsi_dt_lebar <- list(
   fixedColumns = list(leftColumns = 3)
 )
 
+template_wa_default <- list(
+  "JATUH TEMPO" = "Yth. Bapak/Ibu {NAMA}, kami dari PT Pegadaian Cabang Pasar Rumput menginformasikan bahwa kredit gadai Anda dengan No. SBG {SBG} telah memasuki masa jatuh tempo. Mohon segera melakukan pelunasan, perpanjangan, atau cicilan melalui outlet Pegadaian terdekat atau aplikasi Tring!/Pegadaian Digital agar barang jaminan Anda tetap aman. Terima kasih.\n\nAbaikan pesan ini apabila Anda sudah melakukan pembayaran.",
+  "AKAN DILELANG" = "Yth. Bapak/Ibu {NAMA}, kami dari PT Pegadaian Cabang Pasar Rumput menginformasikan bahwa barang jaminan kredit gadai Anda dengan No. SBG {SBG} telah masuk dalam daftar persiapan lelang. Mohon segera melakukan pelunasan atau penyelesaian kewajiban melalui outlet Pegadaian terdekat atau aplikasi Tring!/Pegadaian Digital sebelum jadwal pelaksanaan lelang berlangsung. Terima kasih.\n\nAbaikan pesan ini apabila Anda sudah melakukan pembayaran."
+)
+
 # ==============================================================================
-# 2. ANTARMUKA PENGGUNA (UI - 6 TAB TERSTRUKTUR + PIN AKSES)
+# 2. ANTARMUKA PENGGUNA (UI - 7 TAB TERSTRUKTUR + PIN AKSES)
 # ==============================================================================
 ui <- page_navbar(
   title = "Sistem Manajemen Lelang & Bazar - PT Pegadaian Cabang Pasar Rumput",
@@ -497,11 +552,81 @@ ui <- page_navbar(
       br(),
       DTOutput("tbl_kredit_tombokan")
     )
+  ),
+  
+  # ----------------------------------------------------------------------------
+  # TAB 7: KONTAK NASABAH (JATUH TEMPO & AKAN DILELANG - DUKUNG 2 NO HP)
+  # ----------------------------------------------------------------------------
+  nav_panel(
+    title = "7. Kontak Nasabah",
+    layout_sidebar(
+      sidebar = sidebar(
+        width = 410,
+        open = TRUE,
+        title = "Import & Template Pesan WA",
+        accordion(
+          open = "Import PDF Laporan (Jatuh Tempo / Lelang)",
+          
+          accordion_panel(
+            "Import PDF Laporan (Jatuh Tempo / Lelang)",
+            selectInput("kt_kategori_pdf", "Kategori Nasabah di PDF:",
+                        choices = c("JATUH TEMPO", "AKAN DILELANG")),
+            fileInput("file_pdf_kontak", "Pilih File PDF Laporan:", accept = ".pdf"),
+            actionButton("btn_import_pdf_kontak", "Ekstrak & Simpan dari PDF", class = "btn-primary w-100 mb-2"),
+            hr(),
+            actionButton("btn_tarik_pralelang_kontak", "Tarik Daftar Akad dari Tab 1 (Pra-Lelang)", class = "btn-outline-success w-100")
+          ),
+          
+          accordion_panel(
+            "Input / Update Manual Nomor HP Nasabah",
+            textInput("kt_sbg", "No. SBG / No. Akad:", placeholder = "Contoh: 1291026010051665 atau 125"),
+            textInput("kt_nama", "Nama Nasabah:", placeholder = "Nama lengkap nasabah"),
+            fluidRow(
+              column(6, textInput("kt_hp_1", "No. HP 1 (Utama):", placeholder = "0812... / 812...")),
+              column(6, textInput("kt_hp_2", "No. HP 2 (Cadangan):", placeholder = "Opsional"))
+            ),
+            selectInput("kt_kategori_manual", "Kategori Pesan:", choices = c("JATUH TEMPO", "AKAN DILELANG")),
+            actionButton("btn_simpan_kontak_manual", "Simpan / Update Kontak", class = "btn-success w-100")
+          ),
+          
+          accordion_panel(
+            "Edit Template Pesan WhatsApp",
+            selectInput("kt_pilih_template", "Lihat/Edit Template Kategori:", choices = c("JATUH TEMPO", "AKAN DILELANG")),
+            textAreaInput("kt_teks_template", "Isi Pesan (Gunakan {NAMA} dan {SBG}):",
+                          value = template_wa_default[["JATUH TEMPO"]], rows = 7),
+            helpText("Variabel {NAMA} dan {SBG} otomatis diganti dengan data masing-masing nasabah saat tombol WA 1 atau WA 2 diklik.")
+          )
+        )
+      ),
+      
+      card(
+        full_screen = TRUE,
+        card_header(
+          div(class = "d-flex justify-content-between align-items-center flex-wrap gap-2",
+              strong("Daftar Kontak Nasabah Jatuh Tempo & Akan Dilelang"),
+              div(
+                actionButton("btn_pilih_semua_kt", "Pilih Semua", class = "btn-outline-dark btn-sm me-1"),
+                actionButton("btn_tandai_sudah_wa", "Tandai Sudah Dihubungi", class = "btn-success btn-sm me-1"),
+                actionButton("btn_hapus_kontak", "Hapus Baris Terpilih", class = "btn-danger btn-sm me-2"),
+                downloadButton("dl_tab7", "Download Kontak (.xlsx)", class = "btn-outline-success btn-sm")
+              )
+          )
+        ),
+        fluidRow(
+          column(4, selectInput("filter_kt_kategori", "Filter Kategori:", choices = c("SEMUA", "JATUH TEMPO", "AKAN DILELANG"))),
+          column(4, selectInput("filter_kt_status", "Filter Status Kontak:", choices = c("SEMUA", "BELUM DIHUBUNGI", "SUDAH DIHUBUNGI"))),
+          column(4, div(style = "margin-top: 32px;", strong(textOutput("info_total_kontak"))))
+        ),
+        p(class = "text-muted small mb-1",
+          "Jika nasabah memiliki 2 nomor HP, tersedia tombol 'WA 1' dan 'WA 2' di kolom Aksi sehingga jika nomor pertama tidak aktif bisa langsung klik nomor kedua."),
+        DTOutput("tbl_kontak_nasabah")
+      )
+    )
   )
 )
 
 # ==============================================================================
-# 3. LOGIKA SERVER (TERHUBUNG GOOGLE SHEETS - 6 SHEET TERPISAH)
+# 3. LOGIKA SERVER (TERHUBUNG GOOGLE SHEETS - 9 SHEET TERPISAH)
 # ==============================================================================
 server <- function(input, output, session) {
   
@@ -523,7 +648,7 @@ server <- function(input, output, session) {
     if (!is.null(input$input_pin_masuk) && input$input_pin_masuk == PIN_RAHASIA) {
       sudah_login(TRUE)
       removeModal()
-      showNotification("PIN valid. Data tersinkronisasi dengan Google Sheets (6 Tab).", type = "message")
+      showNotification("PIN valid. Data tersinkronisasi dengan Google Sheets (7 Tab).", type = "message")
     } else {
       showNotification("PIN salah! Akses ditolak.", type = "error")
     }
@@ -532,6 +657,7 @@ server <- function(input, output, session) {
   init_data <- load_from_gsheet()
   db_akad   <- reactiveVal(init_data$akad)
   db_barang <- reactiveVal(init_data$barang)
+  db_kontak <- reactiveVal(init_data$kontak)
   
   get_data <- reactive({
     list(
@@ -547,7 +673,6 @@ server <- function(input, output, session) {
   output$judul_tab1 <- renderText({ paste("Data Pra-Lelang:", periode_label()) })
   output$judul_tab2 <- renderText({ paste("Lelang Hari-H / Bazar:", periode_label()) })
   
-  # Sinkronisasi otomatis seluruh sheet (master + 6 sheet laporan tiap tab)
   simpan_semua_ke_gsheet <- function(akd_baru = db_akad(), brg_baru = db_barang()) {
     sync_akad_to_gsheet(akd_baru)
     sync_barang_to_gsheet(brg_baru)
@@ -563,7 +688,6 @@ server <- function(input, output, session) {
     updateSelectInput(session, "filter_periode_tombokan", choices = c("SEMUA PERIODE", daftar_p), selected = "SEMUA PERIODE")
   })
   
-  # Auto-update Harga UDA saat HDLE berubah
   observeEvent(input$hdle_global, {
     req(!is.na(input$hdle_global), input$hdle_global > 0)
     brg <- db_barang()
@@ -742,7 +866,7 @@ server <- function(input, output, session) {
     showNotification(paste(nrow(terpilih), "baris dihapus."), type = "message")
   })
   
-  # Import PDF
+  # Import PDF UP
   hasil_ekstrak_pdf <- reactiveVal(NULL)
   observeEvent(input$btn_preview_pdf, {
     req(input$file_pdf)
@@ -1430,7 +1554,231 @@ server <- function(input, output, session) {
   })
   
   # ----------------------------------------------------------------------------
-  # DOWNLOAD EXCEL TERPISAH UNTUK MASING-MASING TAB (6 TOMBOL)
+  # TAB 7: KONTAK NASABAH (FORMAT DAFTAR KREDIT JATUH TEMPO & PRA-LELANG PEGADAIAN)
+  # ----------------------------------------------------------------------------
+  teks_template_tersimpan <- reactiveValues(
+    "JATUH TEMPO"   = template_wa_default[["JATUH TEMPO"]],
+    "AKAN DILELANG" = template_wa_default[["AKAN DILELANG"]]
+  )
+  
+  observeEvent(input$kt_pilih_template, {
+    updateTextAreaInput(session, "kt_teks_template", value = teks_template_tersimpan[[input$kt_pilih_template]])
+  })
+  
+  observeEvent(input$kt_teks_template, {
+    req(input$kt_pilih_template)
+    teks_template_tersimpan[[input$kt_pilih_template]] <- input$kt_teks_template
+  }, ignoreInit = TRUE)
+  
+  # Ekstrak No. SBG, Nama Nasabah (lewat kolom Rubrik D - KT), serta HP 1 & HP 2 dari PDF Laporan Pegadaian
+  observeEvent(input$btn_import_pdf_kontak, {
+    req(input$file_pdf_kontak)
+    teks_halaman <- pdf_text(input$file_pdf_kontak$datapath)
+    semua_baris  <- unlist(strsplit(teks_halaman, "\n"))
+    semua_baris  <- trimws(semua_baris)
+    semua_baris  <- semua_baris[semua_baris != ""]
+    
+    hasil_list <- list()
+    n_baris <- length(semua_baris)
+    idx_sbg <- which(str_detect(semua_baris, "\\b\\d{14,18}\\b"))
+    
+    for (k in seq_along(idx_sbg)) {
+      start_i <- idx_sbg[k]
+      end_i   <- if (k < length(idx_sbg)) idx_sbg[k + 1] - 1 else min(n_baris, start_i + 5)
+      blok_baris <- semua_baris[start_i:end_i]
+      
+      stop_footer <- which(str_detect(blok_baris, "^TOTAL\\b|Diperiksa Tanggal|Page \\d+ of"))
+      if (length(stop_footer) > 0) blok_baris <- blok_baris[seq_len(stop_footer[1] - 1)]
+      
+      blok_teks <- paste(blok_baris, collapse = " ")
+      no_sbg    <- str_extract(blok_baris[1], "\\b\\d{14,18}\\b")
+      
+      # Ekstrak hingga 2 nomor HP (mendukung 10-14 digit seperti 0825728900 maupun 085880149023)
+      hps <- ekstrak_dua_hp(blok_teks, no_sbg)
+      
+      # Ekstrak Nama Nasabah dari baris 1 (melewati No. SBG dan kolom Rubrik seperti D - KT / D1 - KT)
+      b1_sisa <- sub(paste0(".*", no_sbg, "\\s*"), "", blok_baris[1])
+      b1_sisa <- sub("^[A-Z0-9]{1,3}\\s*-\\s*[A-Z]{1,4}\\s+", "", b1_sisa)
+      nama_b1 <- trimws(str_split(b1_sisa, "\\s+(?:\\+?62|0)?8\\d{7,}|\\s+\\d{2}-\\d{2}-\\d{4}")[[1]][1])
+      nama_b1 <- trimws(gsub("[^A-Za-z.,'\\s]", "", nama_b1))
+      
+      # Cek jika nama lanjut ke baris ke-2 sebelum alamat
+      nama_full <- nama_b1
+      if (length(blok_baris) >= 2) {
+        b2_kandidat <- trimws(str_split(blok_baris[2], "\\s+(?:\\+?62|0)?8\\d{7,}|\\s+\\d{2}-\\d{2}-\\d{4}")[[1]][1])
+        b2_kandidat <- trimws(gsub("[^A-Za-z.,'\\s]", "", b2_kandidat))
+        if (nzchar(b2_kandidat) && nchar(b2_kandidat) >= 3 &&
+            !grepl("^(JL|JALAN|KOMP|BTN|GG|GANG|RT|RW|BLOK|KP|KAMPUNG|PERUM|VILLA|PASAR)\\b", b2_kandidat, ignore.case = TRUE)) {
+          nama_full <- paste(nama_b1, b2_kandidat)
+        }
+      }
+      if (is.na(nama_full) || nama_full == "") nama_full <- "-"
+      
+      hasil_list[[length(hasil_list) + 1]] <- data.frame(
+        id_kontak = paste0(no_sbg, "-", gsub(" ", "", input$kt_kategori_pdf)),
+        no_sbg = as.character(no_sbg),
+        nama = toupper(trimws(nama_full)),
+        no_hp_1 = hps[1],
+        no_hp_2 = hps[2],
+        kategori = input$kt_kategori_pdf,
+        status_kontak = "BELUM DIHUBUNGI",
+        tgl_input = format(Sys.Date(), "%Y-%m-%d"),
+        stringsAsFactors = FALSE
+      )
+    }
+    
+    df_baru <- bind_rows(hasil_list) %>% distinct(id_kontak, .keep_all = TRUE)
+    if (nrow(df_baru) == 0) {
+      showNotification("Tidak ditemukan nomor SBG (14-18 digit) di file PDF tersebut.", type = "warning")
+      return()
+    }
+    
+    kt <- db_kontak()
+    kt <- bind_rows(df_baru, kt) %>% distinct(id_kontak, .keep_all = TRUE)
+    db_kontak(kt)
+    sync_kontak_to_gsheet(kt)
+    showNotification(paste(nrow(df_baru), "nasabah berhasil diekstrak ke daftar", input$kt_kategori_pdf), type = "message")
+  })
+  
+  # Tarik akad dari Tab 1 (Pra-Lelang) ke daftar kontak AKAN DILELANG
+  observeEvent(input$btn_tarik_pralelang_kontak, {
+    df_pra <- data_tab1_barang() %>% distinct(no_akad, .keep_all = TRUE)
+    if (nrow(df_pra) == 0) {
+      showNotification("Belum ada data di Tab 1 (Pra-Lelang) untuk periode aktif.", type = "warning")
+      return()
+    }
+    df_baru <- data.frame(
+      id_kontak = paste0(df_pra$no_akad, "-AKANDILELANG"),
+      no_sbg = as.character(df_pra$no_akad),
+      nama = toupper(df_pra$nama),
+      no_hp_1 = "",
+      no_hp_2 = "",
+      kategori = "AKAN DILELANG",
+      status_kontak = "BELUM DIHUBUNGI",
+      tgl_input = format(Sys.Date(), "%Y-%m-%d"),
+      stringsAsFactors = FALSE
+    )
+    kt <- db_kontak()
+    kt <- bind_rows(df_baru, kt) %>% distinct(id_kontak, .keep_all = TRUE)
+    db_kontak(kt)
+    sync_kontak_to_gsheet(kt)
+    showNotification(paste(nrow(df_baru), "akad dari Pra-Lelang ditambahkan ke kategori AKAN DILELANG."), type = "message")
+  })
+  
+  # Input / Update manual nomor HP 1 & HP 2 nasabah
+  observeEvent(input$btn_simpan_kontak_manual, {
+    req(trimws(input$kt_sbg) != "")
+    sbg_clean <- trimws(input$kt_sbg)
+    id_k <- paste0(sbg_clean, "-", gsub(" ", "", input$kt_kategori_manual))
+    baris <- data.frame(
+      id_kontak = id_k,
+      no_sbg = sbg_clean,
+      nama = ifelse(trimws(input$kt_nama) == "", "-", toupper(trimws(input$kt_nama))),
+      no_hp_1 = normalisasi_hp(input$kt_hp_1),
+      no_hp_2 = normalisasi_hp(input$kt_hp_2),
+      kategori = input$kt_kategori_manual,
+      status_kontak = "BELUM DIHUBUNGI",
+      tgl_input = format(Sys.Date(), "%Y-%m-%d"),
+      stringsAsFactors = FALSE
+    )
+    kt <- db_kontak()
+    kt <- bind_rows(baris, kt) %>% distinct(id_kontak, .keep_all = TRUE)
+    db_kontak(kt)
+    sync_kontak_to_gsheet(kt)
+    updateTextInput(session, "kt_sbg", value = "")
+    updateTextInput(session, "kt_nama", value = "")
+    updateTextInput(session, "kt_hp_1", value = "")
+    updateTextInput(session, "kt_hp_2", value = "")
+    showNotification("Data kontak nasabah disimpan ke Google Sheets.", type = "message")
+  })
+  
+  data_kontak_filtered <- reactive({
+    df <- db_kontak() %>% distinct(id_kontak, .keep_all = TRUE)
+    if (!is.null(input$filter_kt_kategori) && input$filter_kt_kategori != "SEMUA") {
+      df <- df %>% filter(kategori == input$filter_kt_kategori)
+    }
+    if (!is.null(input$filter_kt_status) && input$filter_kt_status != "SEMUA") {
+      df <- df %>% filter(status_kontak == input$filter_kt_status)
+    }
+    df
+  })
+  
+  output$info_total_kontak <- renderText({
+    df <- data_kontak_filtered()
+    paste0("Menampilkan ", nrow(df), " nasabah (", sum(df$status_kontak == "BELUM DIHUBUNGI"), " belum dihubungi)")
+  })
+  
+  output$tbl_kontak_nasabah <- renderDT({
+    df <- data_kontak_filtered()
+    if (nrow(df) == 0) {
+      return(datatable(data.frame(Info = "Belum ada data kontak nasabah. Silakan import PDF atau input manual di panel kiri."), rownames = FALSE))
+    }
+    
+    tombol_wa <- vapply(seq_len(nrow(df)), function(i) {
+      hp1 <- df$no_hp_1[i]
+      hp2 <- df$no_hp_2[i]
+      ada_1 <- !is.na(hp1) && hp1 != ""
+      ada_2 <- !is.na(hp2) && hp2 != ""
+      
+      if (!ada_1 && !ada_2) {
+        return("<span class='badge bg-secondary'>No HP Kosong</span>")
+      }
+      
+      tpl <- teks_template_tersimpan[[df$kategori[i]]]
+      if (is.null(tpl)) tpl <- template_wa_default[["JATUH TEMPO"]]
+      pesan <- gsub("\\{NAMA\\}", df$nama[i], tpl)
+      pesan <- gsub("\\{SBG\\}", df$no_sbg[i], pesan)
+      pesan_enc <- utils::URLencode(pesan, reserved = TRUE)
+      
+      btns <- character(0)
+      if (ada_1) {
+        btns <- c(btns, paste0("<a href='https://wa.me/", hp1, "?text=", pesan_enc, "' target='_blank' class='btn btn-success btn-sm me-1'>WA 1</a>"))
+      }
+      if (ada_2) {
+        btns <- c(btns, paste0("<a href='https://wa.me/", hp2, "?text=", pesan_enc, "' target='_blank' class='btn btn-outline-success btn-sm'>WA 2</a>"))
+      }
+      paste(btns, collapse = " ")
+    }, character(1))
+    
+    df_tampil <- df %>%
+      mutate(aksi_wa = tombol_wa) %>%
+      select(no_sbg, nama, no_hp_1, no_hp_2, kategori, status_kontak, tgl_input, aksi_wa)
+    
+    datatable(
+      df_tampil, selection = "multiple", rownames = FALSE, escape = FALSE,
+      colnames = c("No. SBG / Akad", "Nama Nasabah", "No. HP 1", "No. HP 2", "Kategori", "Status Kontak", "Tgl Input", "Aksi WhatsApp"),
+      options = list(pageLength = 15, scrollX = TRUE)
+    ) %>%
+      formatStyle("kategori", backgroundColor = styleEqual(c("JATUH TEMPO", "AKAN DILELANG"), c("#fff3cd", "#f8d7da"))) %>%
+      formatStyle("status_kontak", backgroundColor = styleEqual(c("BELUM DIHUBUNGI", "SUDAH DIHUBUNGI"), c("#e2e3e5", "#d1e7dd")))
+  })
+  
+  proxy_kt <- dataTableProxy("tbl_kontak_nasabah")
+  observeEvent(input$btn_pilih_semua_kt, { selectRows(proxy_kt, seq_len(nrow(data_kontak_filtered()))) })
+  
+  observeEvent(input$btn_tandai_sudah_wa, {
+    idx <- input$tbl_kontak_nasabah_rows_selected
+    req(length(idx) > 0)
+    terpilih <- data_kontak_filtered()[idx, ]
+    kt <- db_kontak()
+    kt$status_kontak[kt$id_kontak %in% terpilih$id_kontak] <- "SUDAH DIHUBUNGI"
+    db_kontak(kt)
+    sync_kontak_to_gsheet(kt)
+    showNotification(paste(length(idx), "nasabah ditandai SUDAH DIHUBUNGI."), type = "message")
+  })
+  
+  observeEvent(input$btn_hapus_kontak, {
+    idx <- input$tbl_kontak_nasabah_rows_selected
+    req(length(idx) > 0)
+    terpilih <- data_kontak_filtered()[idx, ]
+    kt <- db_kontak() %>% filter(!id_kontak %in% terpilih$id_kontak)
+    db_kontak(kt)
+    sync_kontak_to_gsheet(kt)
+    showNotification(paste(nrow(terpilih), "data kontak dihapus."), type = "message")
+  })
+  
+  # ----------------------------------------------------------------------------
+  # DOWNLOAD EXCEL TERPISAH UNTUK MASING-MASING TAB (7 TOMBOL)
   # ----------------------------------------------------------------------------
   output$dl_tab1 <- downloadHandler(
     filename = function() paste0("1_PraLelang_", gsub(" ", "_", periode_label()), ".xlsx"),
@@ -1492,6 +1840,16 @@ server <- function(input, output, session) {
       wb <- createWorkbook()
       addWorksheet(wb, "Kredit_Tombokan")
       writeData(wb, "Kredit_Tombokan", data_tombokan())
+      saveWorkbook(wb, file, overwrite = TRUE)
+    }
+  )
+  
+  output$dl_tab7 <- downloadHandler(
+    filename = function() paste0("7_Kontak_Nasabah_", format(Sys.Date(), "%Y%m%d"), ".xlsx"),
+    content = function(file) {
+      wb <- createWorkbook()
+      addWorksheet(wb, "Kontak_Nasabah")
+      writeData(wb, "Kontak_Nasabah", data_kontak_filtered())
       saveWorkbook(wb, file, overwrite = TRUE)
     }
   )
