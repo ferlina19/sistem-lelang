@@ -5,61 +5,93 @@ library(dplyr)
 library(tidyr)
 library(readxl)
 library(openxlsx)
-library(RSQLite)
-library(DBI)
+library(googlesheets4)
 library(pdftools)
 library(stringr)
 
 # ==============================================================================
-# 1. INISIALISASI DATABASE LOKAL (SQLite) & MASTER KONVERSI KADAR
+# 1. INISIALISASI DATABASE CLOUD (GOOGLE SHEETS) & MASTER KONVERSI KADAR
 # ==============================================================================
-db_path <- "database_lelang_pasrum_v5.sqlite"
+# Autentikasi aman melalui Environment Variables di Posit Connect Cloud
+google_json <- Sys.getenv("GOOGLE_JSON")
+SHEET_URL   <- Sys.getenv("SHEET_URL")
 
-init_db <- function() {
-  con <- dbConnect(SQLite(), db_path)
-  
-  # Tabel Parent: 1 baris per No Akad (UP, Pajak %, dan LIMIT tunggal)
-  dbExecute(con, "
-    CREATE TABLE IF NOT EXISTS tabel_akad (
-      no_akad TEXT PRIMARY KEY,
-      nama TEXT,
-      unit TEXT,
-      produk TEXT,
-      up REAL,
-      pajak_persen REAL DEFAULT 2.0,
-      limit_akad REAL
-    )
-  ")
-  
-  # Tabel Child: Rincian fisik barang (Taksiran Awal tetap utuh + Taksiran Pembeli Hari-H)
-  dbExecute(con, "
-    CREATE TABLE IF NOT EXISTS tabel_barang (
-      id_barang TEXT PRIMARY KEY,
-      no_akad TEXT,
-      bj TEXT,
-      kadar_awal INTEGER,
-      persen_awal REAL,
-      berat_kotor REAL,
-      berat_bersih_awal REAL,
-      kadar_pembeli INTEGER,
-      persen_pembeli REAL,
-      berat_bersih_pembeli REAL,
-      status_taksir_pembeli TEXT DEFAULT 'SESUAI AWAL',
-      hdle_terakhir REAL,
-      harga_uda REAL,
-      golongan_periode TEXT,
-      status_lelang TEXT DEFAULT 'BELUM LELANG',
-      jenis_laku TEXT DEFAULT '-',
-      harga_terjual REAL DEFAULT 0,
-      riwayat_periode TEXT,
-      jumlah_ikut_lelang INTEGER DEFAULT 1,
-      FOREIGN KEY (no_akad) REFERENCES tabel_akad(no_akad)
-    )
-  ")
-  dbDisconnect(con)
+if (google_json != "") {
+  json_path <- tempfile(fileext = ".json")
+  writeLines(google_json, json_path)
+  gs4_auth(path = json_path)
+} else {
+  # Fallback jika dijalankan lokal di RStudio (pastikan file .json ada atau login interaktif)
+  gs4_auth()
 }
 
-init_db()
+# Definisi struktur kolom standar agar tabel kosong tetap terbaca rapi
+cols_akad <- c("no_akad", "nama", "unit", "produk", "up", "pajak_persen", "limit_akad")
+cols_barang <- c(
+  "id_barang", "no_akad", "bj", "kadar_awal", "persen_awal", "berat_kotor", "berat_bersih_awal",
+  "kadar_pembeli", "persen_pembeli", "berat_bersih_pembeli", "status_taksir_pembeli",
+  "hdle_terakhir", "harga_uda", "golongan_periode", "status_lelang", "jenis_laku",
+  "harga_terjual", "riwayat_periode", "jumlah_ikut_lelang"
+)
+
+empty_akad_df <- function() {
+  data.frame(
+    no_akad = character(), nama = character(), unit = character(), produk = character(),
+    up = numeric(), pajak_persen = numeric(), limit_akad = numeric(),
+    stringsAsFactors = FALSE
+  )
+}
+
+empty_barang_df <- function() {
+  data.frame(
+    id_barang = character(), no_akad = character(), bj = character(),
+    kadar_awal = integer(), persen_awal = numeric(), berat_kotor = numeric(), berat_bersih_awal = numeric(),
+    kadar_pembeli = integer(), persen_pembeli = numeric(), berat_bersih_pembeli = numeric(),
+    status_taksir_pembeli = character(), hdle_terakhir = numeric(), harga_uda = numeric(),
+    golongan_periode = character(), status_lelang = character(), jenis_laku = character(),
+    harga_terjual = numeric(), riwayat_periode = character(), jumlah_ikut_lelang = integer(),
+    stringsAsFactors = FALSE
+  )
+}
+
+init_gsheet <- function() {
+  req(SHEET_URL != "")
+  existing_sheets <- sheet_names(SHEET_URL)
+  if (!"tabel_akad" %in% existing_sheets) {
+    sheet_write(empty_akad_df(), ss = SHEET_URL, sheet = "tabel_akad")
+  }
+  if (!"tabel_barang" %in% existing_sheets) {
+    sheet_write(empty_barang_df(), ss = SHEET_URL, sheet = "tabel_barang")
+  }
+}
+
+load_from_gsheet <- function() {
+  init_gsheet()
+  akad <- tryCatch({
+    df <- read_sheet(SHEET_URL, sheet = "tabel_akad", col_types = "ccccddd")
+    if (nrow(df) == 0) empty_akad_df() else as.data.frame(df, stringsAsFactors = FALSE)
+  }, error = function(e) empty_akad_df())
+  
+  barang <- tryCatch({
+    df <- read_sheet(SHEET_URL, sheet = "tabel_barang", col_types = "cccidddiddcddcccddc")
+    if (nrow(df) == 0) empty_barang_df() else as.data.frame(df, stringsAsFactors = FALSE)
+  }, error = function(e) empty_barang_df())
+  
+  list(
+    akad = akad %>% distinct(no_akad, .keep_all = TRUE),
+    barang = barang %>% distinct(id_barang, .keep_all = TRUE)
+  )
+}
+
+sync_akad_to_gsheet <- function(df_akad) {
+  out <- if (nrow(df_akad) == 0) empty_akad_df() else df_akad[, cols_akad, drop = FALSE]
+  sheet_write(out, ss = SHEET_URL, sheet = "tabel_akad")
+}
+
+sync_barang_to_gsheet <- function(df_barang) {
+  out <- if (nrow(df_barang) == 0) empty_barang_df() else df_barang[, cols_barang, drop = FALSE]
+  sheet_write(out, ss = SHEET_URL, sheet = "tabel_barang")
+}
 
 master_kadar <- c(
   "8" = 33.3, "10" = 40.0, "14" = 60.0, "16" = 68.0, "17" = 72.0,
@@ -71,7 +103,6 @@ daftar_produk <- c(
   "LM - ANTAM", "LM - G24", "LM - UBS", "LM - HARTADINATA", "LM - LAINNYA"
 )
 
-# Daftar Unit Kerja yang diperbarui
 daftar_unit <- c("CABANG", "MENCOS", "MENPUL", "SAHARJO", "BRIGUN")
 
 daftar_bulan <- c("Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -343,12 +374,12 @@ ui <- page_navbar(
 )
 
 # ==============================================================================
-# 3. LOGIKA SERVER
+# 3. LOGIKA SERVER (TERHUBUNG GOOGLE SHEETS)
 # ==============================================================================
 server <- function(input, output, session) {
   
   # ----------------------------------------------------------------------------
-  # KEAMANAN PIN AKSES (Ganti PIN sesuai kesepakatan dengan pihak cabang)
+  # KEAMANAN PIN AKSES
   # ----------------------------------------------------------------------------
   PIN_RAHASIA <- "12974"
   sudah_login <- reactiveVal(FALSE)
@@ -368,14 +399,23 @@ server <- function(input, output, session) {
     if (!is.null(input$input_pin_masuk) && input$input_pin_masuk == PIN_RAHASIA) {
       sudah_login(TRUE)
       removeModal()
-      showNotification("PIN valid. Selamat bertugas.", type = "message")
+      showNotification("PIN valid. Data tersinkronisasi dengan Google Sheets.", type = "message")
     } else {
       showNotification("PIN salah! Akses ditolak.", type = "error")
     }
   })
   
-  db_trigger <- reactiveVal(0)
-  refresh_data <- function() db_trigger(db_trigger() + 1)
+  # Memuat data dari Google Sheets saat sesi dimulai ke reactiveVal
+  init_data <- load_from_gsheet()
+  db_akad   <- reactiveVal(init_data$akad)
+  db_barang <- reactiveVal(init_data$barang)
+  
+  get_data <- reactive({
+    list(
+      akad = db_akad() %>% distinct(no_akad, .keep_all = TRUE),
+      barang = db_barang() %>% distinct(id_barang, .keep_all = TRUE)
+    )
+  })
   
   periode_label <- reactive({
     paste0(input$bulan_aktif, " ", input$tahun_aktif, " - ", input$cutoff_aktif)
@@ -383,15 +423,6 @@ server <- function(input, output, session) {
   
   output$judul_tab1 <- renderText({ paste("Data Pra-Lelang:", periode_label()) })
   output$judul_tab2 <- renderText({ paste("Lelang Hari-H / Bazar:", periode_label()) })
-  
-  get_data <- reactive({
-    db_trigger()
-    con <- dbConnect(SQLite(), db_path)
-    akad <- dbReadTable(con, "tabel_akad") %>% distinct(no_akad, .keep_all = TRUE)
-    barang <- dbReadTable(con, "tabel_barang") %>% distinct(id_barang, .keep_all = TRUE)
-    dbDisconnect(con)
-    list(akad = akad, barang = barang)
-  })
   
   observe({
     d <- get_data()
@@ -405,15 +436,14 @@ server <- function(input, output, session) {
   # Auto-update Harga UDA saat HDLE berubah
   observeEvent(input$hdle_global, {
     req(!is.na(input$hdle_global), input$hdle_global > 0)
-    con <- dbConnect(SQLite(), db_path)
-    dbExecute(con, "
-      UPDATE tabel_barang
-      SET hdle_terakhir = ?,
-          harga_uda = ? * (persen_pembeli / 100.0) * berat_bersih_pembeli
-      WHERE status_lelang != 'LAKU'
-    ", params = list(input$hdle_global, input$hdle_global))
-    dbDisconnect(con)
-    refresh_data()
+    brg <- db_barang()
+    if (nrow(brg) > 0 && any(brg$status_lelang != "LAKU")) {
+      idx_upd <- brg$status_lelang != "LAKU"
+      brg$hdle_terakhir[idx_upd] <- input$hdle_global
+      brg$harga_uda[idx_upd]     <- input$hdle_global * (brg$persen_pembeli[idx_upd] / 100.0) * brg$berat_bersih_pembeli[idx_upd]
+      db_barang(brg)
+      sync_barang_to_gsheet(brg)
+    }
   }, ignoreInit = TRUE)
   
   observeEvent(input$pajak_global, {
@@ -423,14 +453,13 @@ server <- function(input, output, session) {
   
   observeEvent(input$btn_terapkan_pajak, {
     req(!is.na(input$pajak_global))
-    con <- dbConnect(SQLite(), db_path)
-    dbExecute(con, "
-      UPDATE tabel_akad
-      SET pajak_persen = ?,
-          limit_akad = ROUND(up * (1 + (? / 100.0)), 0)
-    ", params = list(input$pajak_global, input$pajak_global))
-    dbDisconnect(con)
-    refresh_data()
+    akd <- db_akad()
+    if (nrow(akd) > 0) {
+      akd$pajak_persen <- input$pajak_global
+      akd$limit_akad   <- round(akd$up * (1 + (input$pajak_global / 100.0)), 0)
+      db_akad(akd)
+      sync_akad_to_gsheet(akd)
+    }
     showNotification(paste0("Pajak seluruh akad diperbarui menjadi ", input$pajak_global, "%."), type = "message")
   })
   
@@ -446,42 +475,51 @@ server <- function(input, output, session) {
   })
   
   simpan_item_ke_db <- function(akad_raw, nama_raw, unit_raw, produk_raw, up_raw, pajak_raw, limit_raw,
-                                bj_raw, kadar_raw, persen_raw, kotor_raw, bersih_raw, status_raw) {
-    con <- dbConnect(SQLite(), db_path)
+                                bj_raw, kadar_raw, persen_raw, kotor_raw, bersih_raw, status_raw,
+                                auto_sync = TRUE) {
     akad_clean <- trimws(akad_raw)
+    akd <- db_akad()
+    brg <- db_barang()
     
-    cek_akad <- dbGetQuery(con, "SELECT * FROM tabel_akad WHERE no_akad = ?", params = list(akad_clean))
-    if (nrow(cek_akad) == 0) {
-      dbExecute(con, "
-        INSERT INTO tabel_akad (no_akad, nama, unit, produk, up, pajak_persen, limit_akad)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      ", params = list(akad_clean, toupper(nama_raw), unit_raw, produk_raw, up_raw, pajak_raw, limit_raw))
-    } else if (cek_akad$up[1] == 0 && up_raw > 0) {
-      dbExecute(con, "
-        UPDATE tabel_akad
-        SET up = ?, pajak_persen = ?, limit_akad = ?,
-            nama = CASE WHEN nama = '-' THEN ? ELSE nama END
-        WHERE no_akad = ?
-      ", params = list(up_raw, pajak_raw, limit_raw, toupper(nama_raw), akad_clean))
+    idx_akd <- which(akd$no_akad == akad_clean)
+    if (length(idx_akd) == 0) {
+      baris_akd <- data.frame(
+        no_akad = akad_clean, nama = toupper(nama_raw), unit = unit_raw, produk = produk_raw,
+        up = up_raw, pajak_persen = pajak_raw, limit_akad = limit_raw,
+        stringsAsFactors = FALSE
+      )
+      akd <- bind_rows(akd, baris_akd)
+    } else if (akd$up[idx_akd[1]] == 0 && up_raw > 0) {
+      akd$up[idx_akd[1]]           <- up_raw
+      akd$pajak_persen[idx_akd[1]] <- pajak_raw
+      akd$limit_akad[idx_akd[1]]   <- limit_raw
+      if (akd$nama[idx_akd[1]] == "-") akd$nama[idx_akd[1]] <- toupper(nama_raw)
     }
     
-    jml_eksisting <- dbGetQuery(con, "SELECT COUNT(*) as n FROM tabel_barang WHERE no_akad = ?", params = list(akad_clean))$n
-    id_brg_baru <- paste0(akad_clean, "-B", jml_eksisting + 1, "-", format(Sys.time(), "%H%M%S"), sample(100:999, 1))
-    
+    jml_eksisting <- sum(brg$no_akad == akad_clean)
+    id_brg_baru   <- paste0(akad_clean, "-B", jml_eksisting + 1, "-", format(Sys.time(), "%H%M%S"), sample(100:999, 1))
     harga_uda_calc <- input$hdle_global * (persen_raw / 100) * bersih_raw
     
-    dbExecute(con, "
-      INSERT INTO tabel_barang (
-        id_barang, no_akad, bj, kadar_awal, persen_awal, berat_kotor, berat_bersih_awal,
-        kadar_pembeli, persen_pembeli, berat_bersih_pembeli, status_taksir_pembeli,
-        hdle_terakhir, harga_uda, golongan_periode, status_lelang, riwayat_periode
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'SESUAI AWAL', ?, ?, ?, ?, ?)
-    ", params = list(
-      id_brg_baru, akad_clean, toupper(bj_raw), as.integer(kadar_raw), persen_raw, kotor_raw, bersih_raw,
-      as.integer(kadar_raw), persen_raw, bersih_raw, input$hdle_global, harga_uda_calc,
-      periode_label(), status_raw, periode_label()
-    ))
-    dbDisconnect(con)
+    baris_brg <- data.frame(
+      id_barang = id_brg_baru, no_akad = akad_clean, bj = toupper(bj_raw),
+      kadar_awal = as.integer(kadar_raw), persen_awal = persen_raw,
+      berat_kotor = kotor_raw, berat_bersih_awal = bersih_raw,
+      kadar_pembeli = as.integer(kadar_raw), persen_pembeli = persen_raw,
+      berat_bersih_pembeli = bersih_raw, status_taksir_pembeli = "SESUAI AWAL",
+      hdle_terakhir = input$hdle_global, harga_uda = harga_uda_calc,
+      golongan_periode = periode_label(), status_lelang = status_raw,
+      jenis_laku = "-", harga_terjual = 0,
+      riwayat_periode = periode_label(), jumlah_ikut_lelang = 1L,
+      stringsAsFactors = FALSE
+    )
+    brg <- bind_rows(brg, baris_brg)
+    
+    db_akad(akd)
+    db_barang(brg)
+    if (auto_sync) {
+      sync_akad_to_gsheet(akd)
+      sync_barang_to_gsheet(brg)
+    }
   }
   
   # ----------------------------------------------------------------------------
@@ -494,7 +532,6 @@ server <- function(input, output, session) {
       input$in_up, input$in_pajak, input$in_limit,
       input$in_bj, input$in_kadar, input$in_persen, input$in_kotor, input$in_bersih, input$in_status_awal
     )
-    refresh_data()
     showNotification(paste("Barang", input$in_bj, "disimpan ke Akad", input$in_akad), type = "message")
     updateTextInput(session, "in_bj", value = "")
     updateNumericInput(session, "in_kotor", value = 0)
@@ -554,12 +591,10 @@ server <- function(input, output, session) {
     idx <- input$tbl_pra_lelang_barang_rows_selected
     req(length(idx) > 0)
     terpilih <- data_tab1_barang()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
-    for (id in terpilih$id_barang) {
-      dbExecute(con, "UPDATE tabel_barang SET status_lelang = 'PAJANG' WHERE id_barang = ?", params = list(id))
-    }
-    dbDisconnect(con)
-    refresh_data()
+    brg <- db_barang()
+    brg$status_lelang[brg$id_barang %in% terpilih$id_barang] <- "PAJANG"
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     showNotification(paste(length(idx), "barang diubah menjadi PAJANG."), type = "message")
   })
   
@@ -567,14 +602,12 @@ server <- function(input, output, session) {
     idx <- input$tbl_pra_lelang_barang_rows_selected
     req(length(idx) > 0)
     terpilih <- data_tab1_barang()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
-    for (i in seq_len(nrow(terpilih))) {
-      dbExecute(con, "DELETE FROM tabel_barang WHERE id_barang = ?", params = list(terpilih$id_barang[i]))
-      sisa_brg <- dbGetQuery(con, "SELECT COUNT(*) as n FROM tabel_barang WHERE no_akad = ?", params = list(terpilih$no_akad[i]))$n
-      if (sisa_brg == 0) dbExecute(con, "DELETE FROM tabel_akad WHERE no_akad = ?", params = list(terpilih$no_akad[i]))
-    }
-    dbDisconnect(con)
-    refresh_data()
+    brg <- db_barang() %>% filter(!id_barang %in% terpilih$id_barang)
+    akd <- db_akad() %>% filter(no_akad %in% brg$no_akad)
+    db_barang(brg)
+    db_akad(akd)
+    sync_barang_to_gsheet(brg)
+    sync_akad_to_gsheet(akd)
     showNotification(paste(nrow(terpilih), "baris dihapus."), type = "message")
   })
   
@@ -619,22 +652,26 @@ server <- function(input, output, session) {
   simpan_data_pdf <- function() {
     df_pdf <- hasil_ekstrak_pdf()
     req(!is.null(df_pdf), nrow(df_pdf) > 0)
-    con <- dbConnect(SQLite(), db_path)
+    akd <- db_akad()
     for (i in seq_len(nrow(df_pdf))) {
       r <- df_pdf[i, ]
-      cek <- dbGetQuery(con, "SELECT no_akad FROM tabel_akad WHERE no_akad = ?", params = list(r$no_akad))
-      if (nrow(cek) > 0) {
-        dbExecute(con, "UPDATE tabel_akad SET up = ?, pajak_persen = ?, limit_akad = ? WHERE no_akad = ?",
-                  params = list(r$up, input$pajak_global, r$limit_akad, r$no_akad))
+      idx <- which(akd$no_akad == r$no_akad)
+      if (length(idx) > 0) {
+        akd$up[idx[1]]           <- r$up
+        akd$pajak_persen[idx[1]] <- input$pajak_global
+        akd$limit_akad[idx[1]]   <- r$limit_akad
       } else {
-        dbExecute(con, "INSERT INTO tabel_akad (no_akad, nama, unit, produk, up, pajak_persen, limit_akad) VALUES (?, '-', ?, 'KCA', ?, ?, ?)",
-                  params = list(r$no_akad, input$pdf_unit_default, r$up, input$pajak_global, r$limit_akad))
+        akd <- bind_rows(akd, data.frame(
+          no_akad = r$no_akad, nama = "-", unit = input$pdf_unit_default, produk = "KCA",
+          up = r$up, pajak_persen = input$pajak_global, limit_akad = r$limit_akad,
+          stringsAsFactors = FALSE
+        ))
       }
     }
-    dbDisconnect(con)
+    db_akad(akd)
+    sync_akad_to_gsheet(akd)
     removeModal()
-    refresh_data()
-    showNotification("UP dari PDF berhasil diperbarui.", type = "message")
+    showNotification("UP dari PDF berhasil diperbarui ke Google Sheets.", type = "message")
   }
   observeEvent(input$btn_simpan_pdf, { simpan_data_pdf() })
   observeEvent(input$btn_simpan_pdf_modal, { simpan_data_pdf() })
@@ -695,11 +732,13 @@ server <- function(input, output, session) {
         row$no_akad_raw, row$nama_raw, input$import_unit_default, input$import_produk_default,
         up_v, input$pajak_global, lim_v,
         as.character(row[[col_bj]]), ifelse(is.na(kdr_v), 16, kdr_v), prs_v,
-        ifelse(is.na(ktr_v), brs_v, ktr_v), brs_v, st_v
+        ifelse(is.na(ktr_v), brs_v, ktr_v), brs_v, st_v,
+        auto_sync = FALSE
       )
     }
-    refresh_data()
-    showNotification(paste("Berhasil import", nrow(df_clean), "barang."), type = "message")
+    sync_akad_to_gsheet(db_akad())
+    sync_barang_to_gsheet(db_barang())
+    showNotification(paste("Berhasil import", nrow(df_clean), "barang ke Google Sheets."), type = "message")
   })
   
   # ----------------------------------------------------------------------------
@@ -794,27 +833,23 @@ server <- function(input, output, session) {
     idx <- input$tbl_hari_h_rows_selected
     req(length(idx) > 0)
     terpilih <- data_hari_h_filtered()[idx, ]
+    brg <- db_barang()
     
-    con <- dbConnect(SQLite(), db_path)
     for (i in seq_len(nrow(terpilih))) {
+      row_idx   <- which(brg$id_barang == terpilih$id_barang[i])
       brs_pakai <- if (length(idx) == 1) input$pembeli_bersih else terpilih$berat_bersih_pembeli[i]
       uda_baru  <- input$hdle_global * (input$pembeli_persen / 100) * brs_pakai
       
-      dbExecute(con, "
-        UPDATE tabel_barang
-        SET kadar_pembeli = ?,
-            persen_pembeli = ?,
-            berat_bersih_pembeli = ?,
-            status_taksir_pembeli = 'DIEDIT PEMBELI',
-            hdle_terakhir = ?,
-            harga_uda = ?
-        WHERE id_barang = ?
-      ", params = list(as.integer(input$pembeli_kadar), input$pembeli_persen, brs_pakai,
-                       input$hdle_global, uda_baru, terpilih$id_barang[i]))
+      brg$kadar_pembeli[row_idx]         <- as.integer(input$pembeli_kadar)
+      brg$persen_pembeli[row_idx]        <- input$pembeli_persen
+      brg$berat_bersih_pembeli[row_idx]  <- brs_pakai
+      brg$status_taksir_pembeli[row_idx] <- "DIEDIT PEMBELI"
+      brg$hdle_terakhir[row_idx]         <- input$hdle_global
+      brg$harga_uda[row_idx]             <- uda_baru
     }
-    dbDisconnect(con)
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     removeModal()
-    refresh_data()
     showNotification(paste("Taksiran pembeli diperbarui untuk", length(idx), "barang."), type = "message")
   })
   
@@ -857,20 +892,22 @@ server <- function(input, output, session) {
     idx <- input$tbl_modal_pilih_sisa_rows_selected
     req(length(idx) > 0)
     terpilih <- sisa_untuk_ditarik()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
+    brg <- db_barang()
     for (i in seq_len(nrow(terpilih))) {
       r <- terpilih[i, ]
+      row_idx  <- which(brg$id_barang == r$id_barang)
       uda_baru <- input$hdle_global * (r$persen_pembeli / 100) * r$berat_bersih_pembeli
-      dbExecute(con, "
-        UPDATE tabel_barang
-        SET golongan_periode = ?, status_lelang = 'PAJANG', hdle_terakhir = ?, harga_uda = ?,
-            riwayat_periode = ?, jumlah_ikut_lelang = jumlah_ikut_lelang + 1
-        WHERE id_barang = ?
-      ", params = list(periode_label(), input$hdle_global, uda_baru, paste0(r$riwayat_periode, " -> ", periode_label()), r$id_barang))
+      
+      brg$golongan_periode[row_idx]   <- periode_label()
+      brg$status_lelang[row_idx]      <- "PAJANG"
+      brg$hdle_terakhir[row_idx]      <- input$hdle_global
+      brg$harga_uda[row_idx]          <- uda_baru
+      brg$riwayat_periode[row_idx]    <- paste0(r$riwayat_periode, " -> ", periode_label())
+      brg$jumlah_ikut_lelang[row_idx] <- brg$jumlah_ikut_lelang[row_idx] + 1L
     }
-    dbDisconnect(con)
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     removeModal()
-    refresh_data()
     showNotification(paste(nrow(terpilih), "barang sisa ditarik ke", periode_label()), type = "message")
   })
   
@@ -906,7 +943,6 @@ server <- function(input, output, session) {
       input$hh_bj, as.integer(input$hh_kadar), prs, input$hh_bersih, input$hh_bersih, "PAJANG"
     )
     removeModal()
-    refresh_data()
     showNotification("Barang susulan hari-H berhasil ditambahkan.", type = "message")
   })
   
@@ -938,21 +974,23 @@ server <- function(input, output, session) {
     req(length(idx) > 0)
     terpilih <- data_hari_h_filtered()[idx, ]
     total_uda <- sum(terpilih$harga_uda, na.rm = TRUE)
+    brg <- db_barang()
     
-    con <- dbConnect(SQLite(), db_path)
     for (i in seq_len(nrow(terpilih))) {
+      row_idx <- which(brg$id_barang == terpilih$id_barang[i])
       harga_final <- if (input$mode_harga_massal == "uda") {
         round(terpilih$harga_uda[i], 0)
       } else {
         prop <- if (total_uda > 0) terpilih$harga_uda[i] / total_uda else 1 / nrow(terpilih)
         round(input$modal_harga_jual * prop, 0)
       }
-      dbExecute(con, "UPDATE tabel_barang SET status_lelang = 'LAKU', jenis_laku = ?, harga_terjual = ? WHERE id_barang = ?",
-                params = list(input$modal_jenis_laku, harga_final, terpilih$id_barang[i]))
+      brg$status_lelang[row_idx] <- "LAKU"
+      brg$jenis_laku[row_idx]    <- input$modal_jenis_laku
+      brg$harga_terjual[row_idx] <- harga_final
     }
-    dbDisconnect(con)
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     removeModal()
-    refresh_data()
     showNotification(paste(nrow(terpilih), "barang berhasil ditandai LAKU sekaligus."), type = "message")
   })
   
@@ -960,12 +998,13 @@ server <- function(input, output, session) {
     idx <- input$tbl_hari_h_rows_selected
     req(length(idx) > 0)
     terpilih <- data_hari_h_filtered()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
-    for (id in terpilih$id_barang) {
-      dbExecute(con, "UPDATE tabel_barang SET status_lelang = 'SISA', jenis_laku = '-', harga_terjual = 0 WHERE id_barang = ?", params = list(id))
-    }
-    dbDisconnect(con)
-    refresh_data()
+    brg <- db_barang()
+    row_idx <- which(brg$id_barang %in% terpilih$id_barang)
+    brg$status_lelang[row_idx] <- "SISA"
+    brg$jenis_laku[row_idx]    <- "-"
+    brg$harga_terjual[row_idx] <- 0
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     showNotification(paste(nrow(terpilih), "barang ditandai SISA sekaligus."), type = "message")
   })
   
@@ -973,12 +1012,13 @@ server <- function(input, output, session) {
     idx <- input$tbl_hari_h_rows_selected
     req(length(idx) > 0)
     terpilih <- data_hari_h_filtered()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
-    for (id in terpilih$id_barang) {
-      dbExecute(con, "UPDATE tabel_barang SET status_lelang = 'PAJANG', jenis_laku = '-', harga_terjual = 0 WHERE id_barang = ?", params = list(id))
-    }
-    dbDisconnect(con)
-    refresh_data()
+    brg <- db_barang()
+    row_idx <- which(brg$id_barang %in% terpilih$id_barang)
+    brg$status_lelang[row_idx] <- "PAJANG"
+    brg$jenis_laku[row_idx]    <- "-"
+    brg$harga_terjual[row_idx] <- 0
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     showNotification(paste(nrow(terpilih), "barang di-reset ke PAJANG."), type = "message")
   })
   
@@ -1153,19 +1193,21 @@ server <- function(input, output, session) {
     idx <- input$tbl_bank_sisa_rows_selected
     req(length(idx) > 0)
     terpilih <- data_bank_sisa()[idx, ]
-    con <- dbConnect(SQLite(), db_path)
+    brg <- db_barang()
     for (i in seq_len(nrow(terpilih))) {
       r <- terpilih[i, ]
+      row_idx  <- which(brg$id_barang == r$id_barang)
       uda_baru <- input$hdle_global * (r$persen_pembeli / 100) * r$berat_bersih_pembeli
-      dbExecute(con, "
-        UPDATE tabel_barang
-        SET golongan_periode = ?, status_lelang = 'PAJANG', hdle_terakhir = ?, harga_uda = ?,
-            riwayat_periode = ?, jumlah_ikut_lelang = jumlah_ikut_lelang + 1
-        WHERE id_barang = ?
-      ", params = list(periode_label(), input$hdle_global, uda_baru, paste0(r$riwayat_periode, " -> ", periode_label()), r$id_barang))
+      
+      brg$golongan_periode[row_idx]   <- periode_label()
+      brg$status_lelang[row_idx]      <- "PAJANG"
+      brg$hdle_terakhir[row_idx]      <- input$hdle_global
+      brg$harga_uda[row_idx]          <- uda_baru
+      brg$riwayat_periode[row_idx]    <- paste0(r$riwayat_periode, " -> ", periode_label())
+      brg$jumlah_ikut_lelang[row_idx] <- brg$jumlah_ikut_lelang[row_idx] + 1L
     }
-    dbDisconnect(con)
-    refresh_data()
+    db_barang(brg)
+    sync_barang_to_gsheet(brg)
     showNotification(paste(nrow(terpilih), "barang sisa dipindahkan ke", periode_label()), type = "message")
   })
   
