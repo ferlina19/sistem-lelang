@@ -12,20 +12,20 @@ library(stringr)
 # ==============================================================================
 # 1. INISIALISASI DATABASE CLOUD (GOOGLE SHEETS) & MASTER KONVERSI KADAR
 # ==============================================================================
-# Autentikasi aman melalui Environment Variables di Posit Connect Cloud
-google_json <- Sys.getenv("GOOGLE_JSON")
-SHEET_URL   <- Sys.getenv("SHEET_URL")
+google_json <- trimws(Sys.getenv("GOOGLE_JSON"))
+SHEET_URL   <- gsub('^"|"$', '', trimws(Sys.getenv("SHEET_URL")))
 
-if (google_json != "") {
+if (nzchar(google_json)) {
   json_path <- tempfile(fileext = ".json")
-  writeLines(google_json, json_path)
+  writeBin(charToRaw(google_json), json_path)
   gs4_auth(path = json_path)
-} else {
-  # Fallback jika dijalankan lokal di RStudio (pastikan file .json ada atau login interaktif)
+} else if (interactive()) {
+  # Hanya berjalan jika dibuka manual di RStudio laptop
   gs4_auth()
+} else {
+  stop("Variabel GOOGLE_JSON belum terbaca di Posit Connect Cloud! Cek Settings > Environment lalu klik Save dan Republish.")
 }
 
-# Definisi struktur kolom standar agar tabel kosong tetap terbaca rapi
 cols_akad <- c("no_akad", "nama", "unit", "produk", "up", "pajak_persen", "limit_akad")
 cols_barang <- c(
   "id_barang", "no_akad", "bj", "kadar_awal", "persen_awal", "berat_kotor", "berat_bersih_awal",
@@ -57,23 +57,33 @@ empty_barang_df <- function() {
 init_gsheet <- function() {
   req(SHEET_URL != "")
   existing_sheets <- sheet_names(SHEET_URL)
-  if (!"tabel_akad" %in% existing_sheets) {
-    sheet_write(empty_akad_df(), ss = SHEET_URL, sheet = "tabel_akad")
-  }
-  if (!"tabel_barang" %in% existing_sheets) {
-    sheet_write(empty_barang_df(), ss = SHEET_URL, sheet = "tabel_barang")
+  semua_tab <- c(
+    "MASTER_AKAD", "MASTER_BARANG",
+    "1_Pra_Lelang", "2_Lelang_Hari_H", "3_Rekap_Periode",
+    "4_Rekap_Produk", "5_Bank_Barang_Sisa", "6_Kredit_Tombokan"
+  )
+  for (nm in semua_tab) {
+    if (!nm %in% existing_sheets) {
+      if (nm == "MASTER_AKAD") {
+        sheet_write(empty_akad_df(), ss = SHEET_URL, sheet = nm)
+      } else if (nm == "MASTER_BARANG") {
+        sheet_write(empty_barang_df(), ss = SHEET_URL, sheet = nm)
+      } else {
+        sheet_write(data.frame(Info = "Belum ada data"), ss = SHEET_URL, sheet = nm)
+      }
+    }
   }
 }
 
 load_from_gsheet <- function() {
   init_gsheet()
   akad <- tryCatch({
-    df <- read_sheet(SHEET_URL, sheet = "tabel_akad", col_types = "ccccddd")
+    df <- read_sheet(SHEET_URL, sheet = "MASTER_AKAD", col_types = "ccccddd")
     if (nrow(df) == 0) empty_akad_df() else as.data.frame(df, stringsAsFactors = FALSE)
   }, error = function(e) empty_akad_df())
   
   barang <- tryCatch({
-    df <- read_sheet(SHEET_URL, sheet = "tabel_barang", col_types = "cccidddiddcddcccddc")
+    df <- read_sheet(SHEET_URL, sheet = "MASTER_BARANG", col_types = "cccidddiddcddcccddc")
     if (nrow(df) == 0) empty_barang_df() else as.data.frame(df, stringsAsFactors = FALSE)
   }, error = function(e) empty_barang_df())
   
@@ -85,12 +95,130 @@ load_from_gsheet <- function() {
 
 sync_akad_to_gsheet <- function(df_akad) {
   out <- if (nrow(df_akad) == 0) empty_akad_df() else df_akad[, cols_akad, drop = FALSE]
-  sheet_write(out, ss = SHEET_URL, sheet = "tabel_akad")
+  sheet_write(out, ss = SHEET_URL, sheet = "MASTER_AKAD")
 }
 
 sync_barang_to_gsheet <- function(df_barang) {
   out <- if (nrow(df_barang) == 0) empty_barang_df() else df_barang[, cols_barang, drop = FALSE]
-  sheet_write(out, ss = SHEET_URL, sheet = "tabel_barang")
+  sheet_write(out, ss = SHEET_URL, sheet = "MASTER_BARANG")
+}
+
+# Fungsi menulis 6 sheet laporan terpisah tiap tab secara otomatis
+sync_laporan_tabs_to_gsheet <- function(df_akad, df_barang, periode_aktif) {
+  akd <- df_akad %>% distinct(no_akad, .keep_all = TRUE)
+  brg <- df_barang %>% distinct(id_barang, .keep_all = TRUE)
+  gab <- brg %>% left_join(akd, by = "no_akad") %>% distinct(id_barang, .keep_all = TRUE)
+  
+  # Tab 1: 1_Pra_Lelang
+  t1 <- gab %>%
+    filter(golongan_periode == periode_aktif) %>%
+    select(no_akad, nama, unit, produk, bj, kadar_awal, persen_awal, berat_kotor, berat_bersih_awal,
+           up, pajak_persen, limit_akad, harga_uda, status_lelang)
+  sheet_write(if (nrow(t1) == 0) data.frame(Info = "Belum ada data periode ini") else t1, ss = SHEET_URL, sheet = "1_Pra_Lelang")
+  
+  # Tab 2: 2_Lelang_Hari_H
+  t2 <- gab %>%
+    filter(golongan_periode == periode_aktif) %>%
+    select(no_akad, nama, unit, produk, bj, kadar_awal, berat_bersih_awal,
+           kadar_pembeli, persen_pembeli, berat_bersih_pembeli, status_taksir_pembeli,
+           up, limit_akad, harga_uda, status_lelang, jenis_laku, harga_terjual)
+  sheet_write(if (nrow(t2) == 0) data.frame(Info = "Belum ada data Hari-H") else t2, ss = SHEET_URL, sheet = "2_Lelang_Hari_H")
+  
+  # Tab 3: 3_Rekap_Periode
+  if (nrow(t2) > 0) {
+    terbayar_global <- brg %>%
+      filter(status_lelang == "LAKU") %>%
+      group_by(no_akad) %>%
+      summarise(total_laku_akad = sum(harga_terjual, na.rm = TRUE), .groups = "drop")
+    
+    t3 <- gab %>%
+      filter(golongan_periode == periode_aktif) %>%
+      group_by(no_akad, nama, unit, produk, up, pajak_persen, limit_akad) %>%
+      summarise(
+        rincian_barang = paste0(bj, " [", status_lelang, "]", collapse = " + "),
+        laku_periode_ini = sum(harga_terjual, na.rm = TRUE),
+        item_belum_laku = sum(status_lelang != "LAKU"),
+        .groups = "drop"
+      ) %>%
+      left_join(terbayar_global, by = "no_akad") %>%
+      mutate(
+        total_laku_akad = ifelse(is.na(total_laku_akad), 0, total_laku_akad),
+        surplus = ifelse(item_belum_laku == 0 & total_laku_akad > limit_akad, total_laku_akad - limit_akad, 0),
+        tombokan = ifelse(item_belum_laku == 0 & total_laku_akad < limit_akad, limit_akad - total_laku_akad, 0)
+      )
+  } else {
+    t3 <- data.frame(Info = "Belum ada rekap periode ini")
+  }
+  sheet_write(t3, ss = SHEET_URL, sheet = "3_Rekap_Periode")
+  
+  # Tab 4: 4_Rekap_Produk
+  if (nrow(gab) > 0) {
+    t4 <- gab %>%
+      group_by(produk) %>%
+      summarise(
+        jml_akad = n_distinct(no_akad),
+        total_item = n(),
+        item_laku = sum(status_lelang == "LAKU"),
+        item_pajang_belum = sum(status_lelang %in% c("PAJANG", "BELUM LELANG")),
+        item_sisa = sum(status_lelang == "SISA"),
+        total_berat_bersih = sum(berat_bersih_pembeli, na.rm = TRUE),
+        total_harga_uda = sum(harga_uda, na.rm = TRUE),
+        total_terjual = sum(harga_terjual, na.rm = TRUE),
+        .groups = "drop"
+      )
+  } else {
+    t4 <- data.frame(Info = "Belum ada data produk")
+  }
+  sheet_write(t4, ss = SHEET_URL, sheet = "4_Rekap_Produk")
+  
+  # Tab 5: 5_Bank_Barang_Sisa
+  if (nrow(gab) > 0 && any(gab$status_lelang == "SISA")) {
+    terbayar <- brg %>%
+      filter(status_lelang == "LAKU") %>%
+      group_by(no_akad) %>%
+      summarise(sudah_masuk = sum(harga_terjual, na.rm = TRUE), .groups = "drop")
+    
+    t5 <- gab %>%
+      filter(status_lelang == "SISA") %>%
+      left_join(terbayar, by = "no_akad") %>%
+      mutate(
+        sudah_masuk = ifelse(is.na(sudah_masuk), 0, sudah_masuk),
+        sisa_limit_akad = pmax(0, limit_akad - sudah_masuk)
+      ) %>%
+      select(no_akad, nama, golongan_periode, unit, produk, bj,
+             persen_pembeli, berat_bersih_pembeli, harga_uda, limit_akad, sisa_limit_akad, jumlah_ikut_lelang)
+  } else {
+    t5 <- data.frame(Info = "Tidak ada barang SISA")
+  }
+  sheet_write(t5, ss = SHEET_URL, sheet = "5_Bank_Barang_Sisa")
+  
+  # Tab 6: 6_Kredit_Tombokan
+  if (nrow(gab) > 0) {
+    t6 <- gab %>%
+      group_by(no_akad, nama, unit, produk, up, pajak_persen, limit_akad) %>%
+      summarise(
+        periode_tercatat = paste(unique(golongan_periode), collapse = ", "),
+        rincian_barang = paste0(bj, " (", berat_bersih_pembeli, "gr) [", status_lelang, "]", collapse = " + "),
+        total_harga_uda = sum(harga_uda, na.rm = TRUE),
+        total_terjual = sum(harga_terjual, na.rm = TRUE),
+        item_belum_laku = sum(status_lelang != "LAKU"),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        status_tombokan = case_when(
+          item_belum_laku == 0 & total_terjual < limit_akad ~ "TOMBOKAN AKTUAL",
+          item_belum_laku > 0  & total_harga_uda < limit_akad ~ "POTENSI TOMBOKAN",
+          TRUE ~ "AMAN / SURPLUS"
+        ),
+        nilai_tombokan_aktual = ifelse(status_tombokan == "TOMBOKAN AKTUAL", limit_akad - total_terjual, 0),
+        potensi_selisih_minus = ifelse(status_tombokan == "POTENSI TOMBOKAN", limit_akad - total_harga_uda, 0)
+      ) %>%
+      filter(status_tombokan != "AMAN / SURPLUS")
+    if (nrow(t6) == 0) t6 <- data.frame(Info = "Tidak ada kredit tombokan")
+  } else {
+    t6 <- data.frame(Info = "Belum ada data tombokan")
+  }
+  sheet_write(t6, ss = SHEET_URL, sheet = "6_Kredit_Tombokan")
 }
 
 master_kadar <- c(
@@ -139,7 +267,6 @@ ui <- page_navbar(
     "))
   ),
   
-  # Header Global: HDLE Auto-Update, Pajak Fleksibel, & Penggolongan Cut-Off
   header = div(
     class = "bg-light border-bottom py-2 px-4 mb-3",
     fluidRow(
@@ -374,13 +501,10 @@ ui <- page_navbar(
 )
 
 # ==============================================================================
-# 3. LOGIKA SERVER (TERHUBUNG GOOGLE SHEETS)
+# 3. LOGIKA SERVER (TERHUBUNG GOOGLE SHEETS - 6 SHEET TERPISAH)
 # ==============================================================================
 server <- function(input, output, session) {
   
-  # ----------------------------------------------------------------------------
-  # KEAMANAN PIN AKSES
-  # ----------------------------------------------------------------------------
   PIN_RAHASIA <- "12974"
   sudah_login <- reactiveVal(FALSE)
   
@@ -399,13 +523,12 @@ server <- function(input, output, session) {
     if (!is.null(input$input_pin_masuk) && input$input_pin_masuk == PIN_RAHASIA) {
       sudah_login(TRUE)
       removeModal()
-      showNotification("PIN valid. Data tersinkronisasi dengan Google Sheets.", type = "message")
+      showNotification("PIN valid. Data tersinkronisasi dengan Google Sheets (6 Tab).", type = "message")
     } else {
       showNotification("PIN salah! Akses ditolak.", type = "error")
     }
   })
   
-  # Memuat data dari Google Sheets saat sesi dimulai ke reactiveVal
   init_data <- load_from_gsheet()
   db_akad   <- reactiveVal(init_data$akad)
   db_barang <- reactiveVal(init_data$barang)
@@ -423,6 +546,13 @@ server <- function(input, output, session) {
   
   output$judul_tab1 <- renderText({ paste("Data Pra-Lelang:", periode_label()) })
   output$judul_tab2 <- renderText({ paste("Lelang Hari-H / Bazar:", periode_label()) })
+  
+  # Sinkronisasi otomatis seluruh sheet (master + 6 sheet laporan tiap tab)
+  simpan_semua_ke_gsheet <- function(akd_baru = db_akad(), brg_baru = db_barang()) {
+    sync_akad_to_gsheet(akd_baru)
+    sync_barang_to_gsheet(brg_baru)
+    sync_laporan_tabs_to_gsheet(akd_baru, brg_baru, periode_label())
+  }
   
   observe({
     d <- get_data()
@@ -443,6 +573,7 @@ server <- function(input, output, session) {
       brg$harga_uda[idx_upd]     <- input$hdle_global * (brg$persen_pembeli[idx_upd] / 100.0) * brg$berat_bersih_pembeli[idx_upd]
       db_barang(brg)
       sync_barang_to_gsheet(brg)
+      sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     }
   }, ignoreInit = TRUE)
   
@@ -459,6 +590,7 @@ server <- function(input, output, session) {
       akd$limit_akad   <- round(akd$up * (1 + (input$pajak_global / 100.0)), 0)
       db_akad(akd)
       sync_akad_to_gsheet(akd)
+      sync_laporan_tabs_to_gsheet(akd, db_barang(), periode_label())
     }
     showNotification(paste0("Pajak seluruh akad diperbarui menjadi ", input$pajak_global, "%."), type = "message")
   })
@@ -517,8 +649,7 @@ server <- function(input, output, session) {
     db_akad(akd)
     db_barang(brg)
     if (auto_sync) {
-      sync_akad_to_gsheet(akd)
-      sync_barang_to_gsheet(brg)
+      simpan_semua_ke_gsheet(akd, brg)
     }
   }
   
@@ -595,6 +726,7 @@ server <- function(input, output, session) {
     brg$status_lelang[brg$id_barang %in% terpilih$id_barang] <- "PAJANG"
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     showNotification(paste(length(idx), "barang diubah menjadi PAJANG."), type = "message")
   })
   
@@ -606,8 +738,7 @@ server <- function(input, output, session) {
     akd <- db_akad() %>% filter(no_akad %in% brg$no_akad)
     db_barang(brg)
     db_akad(akd)
-    sync_barang_to_gsheet(brg)
-    sync_akad_to_gsheet(akd)
+    simpan_semua_ke_gsheet(akd, brg)
     showNotification(paste(nrow(terpilih), "baris dihapus."), type = "message")
   })
   
@@ -670,6 +801,7 @@ server <- function(input, output, session) {
     }
     db_akad(akd)
     sync_akad_to_gsheet(akd)
+    sync_laporan_tabs_to_gsheet(akd, db_barang(), periode_label())
     removeModal()
     showNotification("UP dari PDF berhasil diperbarui ke Google Sheets.", type = "message")
   }
@@ -736,8 +868,7 @@ server <- function(input, output, session) {
         auto_sync = FALSE
       )
     }
-    sync_akad_to_gsheet(db_akad())
-    sync_barang_to_gsheet(db_barang())
+    simpan_semua_ke_gsheet(db_akad(), db_barang())
     showNotification(paste("Berhasil import", nrow(df_clean), "barang ke Google Sheets."), type = "message")
   })
   
@@ -849,6 +980,7 @@ server <- function(input, output, session) {
     }
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     removeModal()
     showNotification(paste("Taksiran pembeli diperbarui untuk", length(idx), "barang."), type = "message")
   })
@@ -907,6 +1039,7 @@ server <- function(input, output, session) {
     }
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     removeModal()
     showNotification(paste(nrow(terpilih), "barang sisa ditarik ke", periode_label()), type = "message")
   })
@@ -990,6 +1123,7 @@ server <- function(input, output, session) {
     }
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     removeModal()
     showNotification(paste(nrow(terpilih), "barang berhasil ditandai LAKU sekaligus."), type = "message")
   })
@@ -1005,6 +1139,7 @@ server <- function(input, output, session) {
     brg$harga_terjual[row_idx] <- 0
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     showNotification(paste(nrow(terpilih), "barang ditandai SISA sekaligus."), type = "message")
   })
   
@@ -1019,6 +1154,7 @@ server <- function(input, output, session) {
     brg$harga_terjual[row_idx] <- 0
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     showNotification(paste(nrow(terpilih), "barang di-reset ke PAJANG."), type = "message")
   })
   
@@ -1208,6 +1344,7 @@ server <- function(input, output, session) {
     }
     db_barang(brg)
     sync_barang_to_gsheet(brg)
+    sync_laporan_tabs_to_gsheet(db_akad(), brg, periode_label())
     showNotification(paste(nrow(terpilih), "barang sisa dipindahkan ke", periode_label()), type = "message")
   })
   
